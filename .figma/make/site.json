@@ -1,0 +1,11 @@
+{
+  "title": "Puzzlefun",
+  "description": "Join friends in real-time to solve colorful jigsaw puzzles, track progress, and unlock increasingly challenging levels together.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
