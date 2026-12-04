@@ -24,7 +24,7 @@ The app is designed for serverless hosting. Several Vercel lambda instances can 
 - **Live collaboration** — piece movement, group snapping, progress, score, presence, and chat stay in sync.
 - **Resilient sessions** — players keep their identity across refreshes and network hiccups; disconnects expire after 25 seconds.
 - **No lost updates** — concurrent actions merge instead of overwriting, even across separate serverless instances.
-- **Admin panel** — Payload admin at `/admin` for inspecting rooms, with game state hidden from public access.
+- **Admin panel** — Payload admin at `/admin` for room operations; public access is limited by the room code.
 
 ## Tech stack
 
@@ -135,7 +135,7 @@ Schema changes are versioned and applied during deployment.
 
 ```bash
 # create a migration after changing a collection
-npm run migrate:create add_some_field
+npm run migrate:create -- add_some_field
 
 # apply pending migrations manually
 npm run migrate
@@ -207,7 +207,7 @@ If you change the domain, update `NEXT_PUBLIC_SITE_URL` and redeploy.
 
 ### Preview deployments
 
-Previews run the same build, including migrations. Point them at a separate Neon branch (or scope `DATABASE_URI` to Production only) so previews don't share rooms or race the migration step.
+The ignore step above means only `vercel-app` builds. If you later enable previews — for example for pull requests — give them a separate Neon branch and scope `DATABASE_URI` to Production, so previews don't share rooms or race the migration step.
 
 ## API reference
 
