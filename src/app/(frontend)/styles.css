@@ -1,0 +1,138 @@
+@import url('https://fonts.googleapis.com/css2?family=Fredoka:wght@600;700&family=Nunito:wght@500;600;700;800;900&display=swap');
+@import 'tailwindcss';
+
+@theme {
+  --font-sans: 'Nunito', sans-serif;
+  --font-display: 'Fredoka', sans-serif;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+  }
+
+  body {
+    font-family: var(--font-sans);
+  }
+
+  button,
+  a {
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+@keyframes win-pop {
+  0% {
+    opacity: 0;
+    transform: translateY(22px) scale(0.94);
+  }
+  65% {
+    transform: translateY(-4px) scale(1.015);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes loading-piece {
+  0%,
+  100% {
+    transform: translateY(0) rotate(-4deg);
+  }
+  50% {
+    transform: translateY(-14px) rotate(4deg);
+  }
+}
+
+.loading-piece {
+  animation: loading-piece 0.8s ease-in-out infinite;
+}
+
+.loading-piece-2 {
+  animation-delay: 0.12s;
+}
+
+.loading-piece-3 {
+  animation-delay: 0.24s;
+}
+
+.win-pop {
+  animation: win-pop 0.55s cubic-bezier(0.2, 0.9, 0.2, 1) both;
+}
+
+.board-shell.board-fullscreen {
+  position: fixed;
+  z-index: 100;
+  inset: 0;
+  display: flex;
+  width: 100vw;
+  max-width: none;
+  height: 100dvh;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: #20283a;
+}
+
+.board-shell.board-fullscreen .board-frame {
+  width: min(100%, calc((100dvh - 48px) * 1.5));
+}
+
+.fullscreen-exit,
+.fullscreen-info,
+.fullscreen-chat {
+  display: none;
+}
+
+.board-shell.board-fullscreen .fullscreen-exit,
+.board-shell.board-fullscreen .fullscreen-info,
+.board-shell.board-fullscreen .fullscreen-chat {
+  display: flex;
+}
+
+@media (max-width: 639px) {
+  .board-shell.board-fullscreen {
+    align-items: center;
+    padding: 64px 8px 12px;
+  }
+
+  .board-shell.board-fullscreen .board-frame {
+    width: min(100%, calc((100dvh - 76px) * 1.5));
+  }
+
+  .board-shell.board-fullscreen .fullscreen-info,
+  .board-shell.board-fullscreen .fullscreen-chat {
+    top: 10px;
+  }
+
+  .board-shell.board-fullscreen .fullscreen-exit {
+    top: 10px;
+    right: 10px;
+    padding: 10px 12px;
+  }
+}
+
+.figma-custom-code-fragment {
+  display: contents;
+}
+
+.figma-bypass-link {
+  position: fixed;
+  top: 8px;
+  left: 8px;
+  z-index: 2147483647;
+  transform: translateY(-150%);
+  border-radius: 6px;
+  background: #111827;
+  color: #fff;
+  padding: 8px 12px;
+  font:
+    600 14px/1.2 system-ui,
+    sans-serif;
+  text-decoration: none;
+}
+
+.figma-bypass-link:focus {
+  transform: translateY(0);
+}
