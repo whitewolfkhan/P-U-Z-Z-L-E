@@ -2,6 +2,7 @@
 
 import Image from 'next/image'
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
+import { isPlayerOnline, type RoomAction } from '@/lib/game-room-state'
 
 type PlayerColor = 'coral' | 'violet' | 'aqua' | 'sun' | 'leaf' | 'rose'
 
@@ -52,6 +53,8 @@ type Room = {
   completedAt?: string
   movingPieceId?: string
   movingBy?: string
+  movingAt?: string
+  revision?: number
   updatedAt?: string
 }
 
@@ -394,6 +397,50 @@ function playerId() {
     : `${Date.now()}-${Math.random().toString(36).slice(2)}`
 }
 
+const ROOM_SESSION_KEY = 'puzzly-room-session'
+
+type RoomSession = {
+  playerId: string
+  name: string
+  code: string
+}
+
+function readRoomSession(): RoomSession | null {
+  try {
+    const raw = window.sessionStorage.getItem(ROOM_SESSION_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<RoomSession>
+    if (
+      typeof parsed.playerId === 'string' &&
+      typeof parsed.name === 'string' &&
+      typeof parsed.code === 'string'
+    ) {
+      return { playerId: parsed.playerId, name: parsed.name, code: parsed.code }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+function writeRoomSession(session: RoomSession | null) {
+  try {
+    if (session) window.sessionStorage.setItem(ROOM_SESSION_KEY, JSON.stringify(session))
+    else window.sessionStorage.removeItem(ROOM_SESSION_KEY)
+  } catch {
+    // Session storage can be unavailable in private modes; the game still works.
+  }
+}
+
+function toRoom(value: unknown): Room {
+  const room = value as Room
+  return {
+    ...room,
+    id: String(room.id),
+    revision: typeof room.revision === 'number' ? room.revision : 0,
+  }
+}
+
 function levelConfig(level: number) {
   return LEVELS[Math.max(0, Math.min(LEVELS.length - 1, level - 1))]
 }
@@ -499,6 +546,27 @@ async function responseData(response: Response) {
   return data
 }
 
+function mergeRoomPresence(current: Room, incoming: Room): Room | null {
+  const nextPlayers = incoming.players || []
+  const nextMessages = incoming.messages || []
+  const changed =
+    JSON.stringify(nextPlayers) !== JSON.stringify(current.players) ||
+    JSON.stringify(nextMessages) !== JSON.stringify(current.messages || []) ||
+    incoming.hostId !== current.hostId ||
+    (incoming.movingBy || '') !== (current.movingBy || '') ||
+    (incoming.movingAt || '') !== (current.movingAt || '')
+  if (!changed) return null
+  return {
+    ...current,
+    players: nextPlayers,
+    messages: nextMessages,
+    hostId: incoming.hostId,
+    movingBy: incoming.movingBy,
+    movingPieceId: incoming.movingPieceId,
+    movingAt: incoming.movingAt,
+  }
+}
+
 export function PuzzleGame() {
   const [screen, setScreen] = useState<Screen>('home')
   const [room, setRoom] = useState<Room | null>(null)
@@ -526,6 +594,7 @@ export function PuzzleGame() {
   const [dragging, setDragging] = useState<{
     pointerId: number
     group: number
+    anchorId: number
     lastX: number
     lastY: number
     placedBefore: number[]
@@ -534,6 +603,19 @@ export function PuzzleGame() {
   const boardShellRef = useRef<HTMLDivElement>(null)
   const latestRoomRef = useRef<Room | null>(null)
   const lastPushRef = useRef(0)
+  const meRef = useRef('')
+  const screenRef = useRef<Screen>('home')
+  const draggingRef = useRef<{
+    pointerId: number
+    group: number
+    anchorId: number
+    lastX: number
+    lastY: number
+    placedBefore: number[]
+  } | null>(null)
+  const settlingRef = useRef(false)
+  const pendingRoomRef = useRef<Room | null>(null)
+  const actionQueueRef = useRef<Promise<void>>(Promise.resolve())
 
   const unlockThrough = useCallback((level: number) => {
     setUnlockedLevel((current) => {
@@ -544,14 +626,98 @@ export function PuzzleGame() {
     })
   }, [])
 
+  const commitRoom = useCallback((next: Room | null) => {
+    if (!next) return
+    const current = latestRoomRef.current
+    const revision = typeof next.revision === 'number' ? next.revision : 0
+    if (current && revision < (current.revision ?? 0)) return
+    const normalized = revision === next.revision ? next : { ...next, revision }
+    latestRoomRef.current = normalized
+    setRoom(normalized)
+  }, [])
+
+  const applyIncomingRoom = useCallback(
+    (incoming: Room) => {
+      commitRoom(incoming)
+      if (incoming.status === 'lobby' && screenRef.current !== 'lobby') {
+        setScreen('lobby')
+        screenRef.current = 'lobby'
+      }
+      if (incoming.status !== 'lobby' && screenRef.current === 'lobby') {
+        setEnteringGame(true)
+        setScreen('game')
+        screenRef.current = 'game'
+        window.setTimeout(() => setEnteringGame(false), 1800)
+      }
+    },
+    [commitRoom],
+  )
+
+  /**
+   * Sends a single mutation to the server. The server applies it to the latest
+   * room state, so an action can never erase another player's changes.
+   */
+  const sendAction = useCallback(
+    (
+      action: RoomAction,
+      options: { apply?: boolean; quiet?: boolean } = {},
+    ): Promise<Room | null> => {
+      const { apply = true, quiet = false } = options
+      const current = latestRoomRef.current
+      if (!current || current.mode === 'solo') return Promise.resolve(null)
+      if (!quiet) setError('')
+
+      const request = actionQueueRef.current.then(async () => {
+        const response = await fetch(`/api/game-rooms/${current.id}/actions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-room-code': current.code,
+          },
+          body: JSON.stringify(action),
+        })
+        const data = await responseData(response)
+        const saved = toRoom(data.doc || data)
+        const target = latestRoomRef.current
+        if (apply && !draggingRef.current && target && target.id === saved.id) commitRoom(saved)
+        return saved
+      })
+
+      const tracked = request.catch((actionError: unknown) => {
+        if (!quiet)
+          setError(
+            actionError instanceof Error ? actionError.message : 'Could not sync the room.',
+          )
+        return null
+      })
+
+      actionQueueRef.current = tracked.then(
+        () => undefined,
+        () => undefined,
+      )
+
+      return tracked
+    },
+    [commitRoom],
+  )
+
   useEffect(() => {
     setUnlockedLevel(Number(localStorage.getItem('puzzly-unlocked') || 1))
     const url = new URL(window.location.href)
-    const roomParam = url.searchParams.get('room')
-    if (roomParam) {
-      setJoinCode(roomParam.toUpperCase().slice(0, 6))
+    const roomParam = url.searchParams.get('room')?.trim().toUpperCase().slice(0, 6)
+    if (!roomParam) return
+    setJoinCode(roomParam)
+    const session = readRoomSession()
+    if (session && session.code === roomParam) {
+      setJoinName(session.name)
+      void enterRoom(roomParam, session.name, session.playerId).then((joined) => {
+        if (!joined) setShowJoin(true)
+      })
+    } else {
       setShowJoin(true)
     }
+    // The initial URL is read once on mount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   useEffect(() => {
@@ -573,7 +739,34 @@ export function PuzzleGame() {
 
   useEffect(() => {
     latestRoomRef.current = room
-  }, [room])
+    screenRef.current = screen
+    meRef.current = me
+    if (room?.mode === 'solo') pendingRoomRef.current = null
+  }, [room, screen, me])
+
+  useEffect(() => {
+    const handlePageHide = () => {
+      const current = latestRoomRef.current
+      const player = meRef.current
+      if (!current || current.mode === 'solo' || !player) return
+      try {
+        void fetch(`/api/game-rooms/${current.id}/actions`, {
+          method: 'POST',
+          keepalive: true,
+          headers: {
+            'Content-Type': 'application/json',
+            'x-room-code': current.code,
+          },
+          body: JSON.stringify({ type: 'leave', playerId: player }),
+        })
+      } catch {
+        // Leaving is best-effort when the tab closes.
+      }
+    }
+
+    window.addEventListener('pagehide', handlePageHide)
+    return () => window.removeEventListener('pagehide', handlePageHide)
+  }, [])
 
   useEffect(() => {
     if (!isFullscreen) return
@@ -597,73 +790,67 @@ export function PuzzleGame() {
     }
   }, [isFullscreen, showFullscreenPreview])
 
-  const pushRoom = useCallback(async (next: Room, quiet = false) => {
-    if (next.mode === 'solo') {
-      setRoom(next)
-      return next
-    }
-    try {
-      const response = await fetch(`/api/game-rooms/${next.id}`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-room-code': next.code,
-        },
-        body: JSON.stringify({
-          status: next.status,
-          mode: 'multi',
-          imageId: next.imageId,
-          pieceCount: next.pieceCount || '24',
-          level: next.level,
-          players: next.players,
-          messages: next.messages || [],
-          pieces: next.pieces,
-          progress: next.progress,
-          startedAt: next.startedAt || null,
-          completedAt: next.completedAt || null,
-          movingPieceId: next.movingPieceId || null,
-          movingBy: next.movingBy || null,
-        }),
-      })
-      const data = await responseData(response)
-      const saved = (data.doc || data) as Room
-      if (!quiet) setRoom(saved)
-      return saved
-    } catch (pushError) {
-      if (!quiet)
-        setError(pushError instanceof Error ? pushError.message : 'Could not sync the room.')
-      return null
-    }
-  }, [])
-
   useEffect(() => {
     if (!room || room.mode === 'solo' || screen === 'home') return
 
+    const roomId = room.id
+    const code = room.code
+    let cancelled = false
+    let tick = 0
+
     const poll = window.setInterval(async () => {
-      if (dragging) return
+      tick += 1
       try {
-        const response = await fetch(
-          `/api/game-rooms?where[code][equals]=${encodeURIComponent(room.code)}&limit=1`,
-          { headers: { 'x-room-code': room.code }, cache: 'no-store' },
-        )
+        const response = await fetch(`/api/game-rooms/${roomId}`, {
+          headers: { 'x-room-code': code },
+          cache: 'no-store',
+        })
         const data = await responseData(response)
-        const incoming = data.docs?.[0] as Room | undefined
-        if (incoming && incoming.updatedAt !== latestRoomRef.current?.updatedAt) {
-          setRoom(incoming)
-          if (incoming.status === 'lobby' && screen !== 'lobby') setScreen('lobby')
-          if (incoming.status !== 'lobby' && screen !== 'game') {
-            setEnteringGame(true)
-            setScreen('game')
-            window.setTimeout(() => setEnteringGame(false), 1800)
+        const incoming = toRoom(data.doc || data)
+        if (cancelled) return
+
+        const current = latestRoomRef.current
+        if (!current) return
+
+        const localRevision = current.revision ?? 0
+        const incomingRevision = incoming.revision ?? 0
+
+        if (incomingRevision > localRevision) {
+          if (draggingRef.current || settlingRef.current) {
+            pendingRoomRef.current = incoming
+            const merged = mergeRoomPresence(current, incoming)
+            if (merged) commitRoom(merged)
+          } else {
+            pendingRoomRef.current = null
+            applyIncomingRoom(incoming)
+          }
+        } else {
+          const merged = mergeRoomPresence(current, incoming)
+          if (merged) commitRoom(merged)
+        }
+
+        if (tick % 8 === 0) {
+          const latest = latestRoomRef.current
+          const player = latest?.players.find(
+            (candidate) => candidate.playerId === meRef.current,
+          )
+          if (player) {
+            void sendAction(
+              { type: 'heartbeat', playerId: player.playerId, name: player.name },
+              { apply: false, quiet: true },
+            )
           }
         }
       } catch {
         // A transient poll failure is retried on the next interval.
       }
-    }, 520)
+    }, 1000)
 
-    return () => window.clearInterval(poll)
-  }, [dragging, room?.code, screen])
+    return () => {
+      cancelled = true
+      window.clearInterval(poll)
+    }
+  }, [applyIncomingRoom, commitRoom, room?.id, room?.mode, screen, sendAction])
 
   useEffect(() => {
     if (!room?.startedAt || room.status === 'lobby') {
@@ -714,14 +901,19 @@ export function PuzzleGame() {
           messages: [],
           pieces: createPieces(MULTI_GRIDS[selectedPieceCount]),
           progress: 0,
+          revision: 0,
         }),
       })
       const data = await responseData(response)
+      const saved = toRoom(data.doc || data)
       setMe(id)
-      setRoom((data.doc || data) as Room)
+      meRef.current = id
+      commitRoom(saved)
+      writeRoomSession({ playerId: id, name: player.name, code: saved.code })
       setScreen('lobby')
+      screenRef.current = 'lobby'
       setShowCreate(false)
-      window.history.replaceState({}, '', `?room=${code}`)
+      window.history.replaceState({}, '', `?room=${saved.code}`)
     } catch (createError) {
       setError(createError instanceof Error ? createError.message : 'Could not create the room.')
     } finally {
@@ -743,7 +935,9 @@ export function PuzzleGame() {
         lastSeen: new Date().toISOString(),
       }
       setMe(id)
-      setRoom({
+      meRef.current = id
+      writeRoomSession(null)
+      commitRoom({
         id: 'solo',
         code: 'SOLO',
         mode: 'solo',
@@ -754,82 +948,97 @@ export function PuzzleGame() {
         players: [player],
         pieces: createPieces(levelConfig(selectedLevel)),
         progress: 0,
+        revision: 0,
         startedAt: new Date().toISOString(),
       })
       setScreen('game')
+      screenRef.current = 'game'
       window.setTimeout(() => setEnteringGame(false), 1800)
     }, 120)
   }
 
+  const enterRoom = useCallback(
+    async (rawCode: string, playerName: string, existingId?: string) => {
+      const code = rawCode.trim().toUpperCase()
+      const displayName = playerName.trim().slice(0, 24)
+      if (displayName.length === 0 || code.length !== 6) {
+        setError('Enter your name and a valid six-character room code.')
+        return false
+      }
+
+      setBusy(true)
+      setError('')
+      try {
+        const lookup = await fetch(
+          `/api/game-rooms?where[code][equals]=${encodeURIComponent(code)}&limit=1`,
+          { headers: { 'x-room-code': code }, cache: 'no-store' },
+        )
+        const lookupData = await responseData(lookup)
+        const found = lookupData.docs?.[0] as Room | undefined
+        if (!found) {
+          throw new Error('We could not find that room. Check the code and try again.')
+        }
+
+        const session = readRoomSession()
+        const id = existingId || (session?.code === code ? session.playerId : playerId())
+        const joinResponse = await fetch(`/api/game-rooms/${found.id}/actions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-room-code': found.code,
+          },
+          body: JSON.stringify({ type: 'join', playerId: id, name: displayName }),
+        })
+        const joinData = await responseData(joinResponse)
+        const saved = toRoom(joinData.doc || joinData)
+
+        setMe(id)
+        meRef.current = id
+        commitRoom(saved)
+        writeRoomSession({ playerId: id, name: displayName, code: saved.code })
+        setShowJoin(false)
+        setShowCreate(false)
+        window.history.replaceState({}, '', `?room=${saved.code}`)
+
+        if (saved.status === 'lobby') {
+          setScreen('lobby')
+          screenRef.current = 'lobby'
+        } else {
+          setEnteringGame(true)
+          setScreen('game')
+          screenRef.current = 'game'
+          window.setTimeout(() => setEnteringGame(false), 1800)
+        }
+        return true
+      } catch (joinError) {
+        setError(joinError instanceof Error ? joinError.message : 'Could not join the room.')
+        return false
+      } finally {
+        setBusy(false)
+      }
+    },
+    [commitRoom],
+  )
+
   const joinRoom = async () => {
-    const code = joinCode.trim().toUpperCase()
-    if (!joinName.trim() || code.length !== 6) {
+    if (!joinName.trim() || joinCode.trim().length !== 6) {
       setError('Enter your name and a valid six-character room code.')
       return
     }
-    setBusy(true)
-    setError('')
-    try {
-      const response = await fetch(
-        `/api/game-rooms?where[code][equals]=${encodeURIComponent(code)}&limit=1`,
-        { headers: { 'x-room-code': code }, cache: 'no-store' },
-      )
-      const data = await responseData(response)
-      const found = data.docs?.[0] as Room | undefined
-      if (!found) throw new Error('We could not find that room. Check the code and try again.')
-      if ((found.players || []).length >= 8) throw new Error('This room is already full.')
-
-      const id = playerId()
-      const player: Player = {
-        playerId: id,
-        name: joinName.trim().slice(0, 24),
-        color: COLORS[found.players.length % COLORS.length],
-        score: 0,
-        moves: 0,
-        connected: true,
-        lastSeen: new Date().toISOString(),
-      }
-      const joined: Room = {
-        ...found,
-        mode: found.mode || 'multi',
-        imageId: found.imageId || ARTWORKS[0].id,
-        pieceCount: found.pieceCount || '24',
-        players: [...found.players, player],
-        messages: found.messages || [],
-      }
-      setMe(id)
-      setRoom(joined)
-      const saved = await pushRoom(joined)
-      if (!saved) throw new Error('Could not join the room.')
-      if (saved.status === 'lobby') {
-        setScreen('lobby')
-      } else {
-        setEnteringGame(true)
-        setScreen('game')
-        window.setTimeout(() => setEnteringGame(false), 1800)
-      }
-      setShowJoin(false)
-      window.history.replaceState({}, '', `?room=${code}`)
-    } catch (joinError) {
-      setError(joinError instanceof Error ? joinError.message : 'Could not join the room.')
-    } finally {
-      setBusy(false)
-    }
+    await enterRoom(joinCode, joinName)
   }
 
   const startGame = async () => {
     if (!room) return
+    setError('')
     setEnteringGame(true)
-    const next: Room = {
-      ...room,
-      status: 'playing',
-      startedAt: new Date().toISOString(),
-      pieces: createPieces(puzzleConfig(room)),
-      progress: 0,
+    const saved = await sendAction({ type: 'start', playerId: me })
+    if (!saved) {
+      setEnteringGame(false)
+      return
     }
-    setRoom(next)
-    await pushRoom(next)
     setScreen('game')
+    screenRef.current = 'game'
     window.setTimeout(() => setEnteringGame(false), 1800)
   }
 
@@ -843,24 +1052,12 @@ export function PuzzleGame() {
   const sendMessage = async () => {
     const text = chatMessage.trim().slice(0, 240)
     const currentRoom = latestRoomRef.current
-    const currentPlayer = currentRoom?.players.find((player) => player.playerId === me)
+    const currentPlayer = currentRoom?.players.find((player) => player.playerId === meRef.current)
     if (!text || !currentRoom || currentRoom.mode === 'solo' || !currentPlayer) return
 
-    const next: Room = {
-      ...currentRoom,
-      messages: [
-        ...(currentRoom.messages || []).slice(-99),
-        {
-          playerId: currentPlayer.playerId,
-          name: currentPlayer.name,
-          text,
-          createdAt: new Date().toISOString(),
-        },
-      ],
-    }
     setChatMessage('')
-    setRoom(next)
-    await pushRoom(next)
+    const saved = await sendAction({ type: 'chat', playerId: currentPlayer.playerId, text })
+    if (!saved) setChatMessage((current) => current || text)
   }
 
   const toggleFullscreen = () => {
@@ -879,65 +1076,98 @@ export function PuzzleGame() {
   }
 
   const beginDrag = (event: PointerEvent<SVGGElement>, piece: Piece) => {
-    if (!room || room.status !== 'playing') return
+    const currentRoom = latestRoomRef.current
+    if (!currentRoom || currentRoom.status !== 'playing') return
     event.preventDefault()
     event.currentTarget.setPointerCapture(event.pointerId)
     const point = pointerPosition(event)
-    const placedBefore = room.pieces.filter(isPiecePlaced).map((current) => current.id)
-    const pieces = room.pieces.map((current) =>
+    const placedBefore = currentRoom.pieces.filter(isPiecePlaced).map((current) => current.id)
+    const pieces = currentRoom.pieces.map((current) =>
       current.group === piece.group ? { ...current, placed: false, locked: false } : current,
     )
     const placedCount = pieces.filter(isPiecePlaced).length
-    setDragging({
+    const dragState = {
       pointerId: event.pointerId,
       group: piece.group,
+      anchorId: piece.id,
       lastX: point.x,
       lastY: point.y,
       placedBefore,
-    })
-    setRoom({
-      ...room,
+    }
+    draggingRef.current = dragState
+    setDragging(dragState)
+    commitRoom({
+      ...currentRoom,
       pieces,
       progress: Math.round((placedCount / pieces.length) * 100),
       movingPieceId: String(piece.id),
       movingBy: myPlayer?.name,
+      movingAt: new Date().toISOString(),
     })
   }
 
   const moveDrag = (event: PointerEvent<SVGSVGElement>) => {
-    if (!dragging || !room || event.pointerId !== dragging.pointerId) return
+    const drag = draggingRef.current
+    const currentRoom = latestRoomRef.current
+    if (!drag || !currentRoom || event.pointerId !== drag.pointerId) return
+
     const point = pointerPosition(event)
-    const dx = point.x - dragging.lastX
-    const dy = point.y - dragging.lastY
-    const nextPieces = room.pieces.map((piece) =>
-      piece.group === dragging.group
+    const dx = point.x - drag.lastX
+    const dy = point.y - drag.lastY
+    if (dx === 0 && dy === 0) return
+
+    const nextPieces = currentRoom.pieces.map((piece) =>
+      piece.group === drag.group
         ? { ...piece, x: piece.x + dx, y: piece.y + dy, placed: false, locked: false }
         : piece,
     )
     const placedCount = nextPieces.filter(isPiecePlaced).length
-    const next = {
-      ...room,
+    const nextRoomState = {
+      ...currentRoom,
       pieces: nextPieces,
       progress: Math.round((placedCount / nextPieces.length) * 100),
       movingBy: myPlayer?.name,
+      movingAt: new Date().toISOString(),
     }
-    setRoom(next)
-    setDragging({ ...dragging, lastX: point.x, lastY: point.y })
+    const nextDrag = { ...drag, lastX: point.x, lastY: point.y }
+    draggingRef.current = nextDrag
+    setDragging(nextDrag)
+    commitRoom(nextRoomState)
 
-    if (Date.now() - lastPushRef.current > 220) {
-      lastPushRef.current = Date.now()
-      void pushRoom(next, true)
-    }
+    if (currentRoom.mode === 'solo') return
+    if (Date.now() - lastPushRef.current < 250) return
+    lastPushRef.current = Date.now()
+    const anchor = nextPieces.find((piece) => piece.id === drag.anchorId)
+    if (!anchor) return
+    void sendAction(
+      {
+        type: 'move',
+        playerId: meRef.current,
+        group: drag.group,
+        anchorId: anchor.id,
+        x: anchor.x,
+        y: anchor.y,
+        startedAt: currentRoom.startedAt,
+      },
+      { apply: false, quiet: true },
+    )
   }
 
   const finishDrag = async (event: PointerEvent<SVGSVGElement>) => {
-    if (!dragging || !room || event.pointerId !== dragging.pointerId) return
-    const { cols, rows } = puzzleConfig(room)
+    const drag = draggingRef.current
+    const currentRoom = latestRoomRef.current
+    if (!drag || !currentRoom || event.pointerId !== drag.pointerId) return
+
+    draggingRef.current = null
+    setDragging(null)
+
+    const { cols, rows } = puzzleConfig(currentRoom)
     const width = BOARD_WIDTH / cols
     const height = BOARD_HEIGHT / rows
-    let nextPieces = room.pieces.map((piece) => ({ ...piece }))
-    const originallyPlaced = new Set(dragging.placedBefore)
-    let activeGroup = dragging.group
+    let nextPieces = currentRoom.pieces.map((piece) => ({ ...piece }))
+    const originallyPlaced = new Set(drag.placedBefore)
+    const originalGroup = drag.group
+    let activeGroup = drag.group
 
     for (const active of nextPieces.filter((piece) => piece.group === activeGroup)) {
       const neighbor = nextPieces.find((candidate) => {
@@ -987,8 +1217,8 @@ export function PuzzleGame() {
     const placedCount = nextPieces.filter(isPiecePlaced).length
     const progress = Math.round((placedCount / nextPieces.length) * 100)
     const complete = placedCount === nextPieces.length
-    const players = room.players.map((player) =>
-      player.playerId === me
+    const players = currentRoom.players.map((player) =>
+      player.playerId === meRef.current
         ? {
             ...player,
             score: player.score + newlyPlaced,
@@ -998,49 +1228,96 @@ export function PuzzleGame() {
         : player,
     )
     const next: Room = {
-      ...room,
+      ...currentRoom,
       pieces: nextPieces,
       players,
       progress,
-      status: complete ? 'completed' : room.status,
-      completedAt: complete ? new Date().toISOString() : room.completedAt,
+      status: complete ? 'completed' : currentRoom.status,
+      completedAt: complete ? new Date().toISOString() : currentRoom.completedAt,
       movingPieceId: undefined,
       movingBy: undefined,
+      movingAt: undefined,
     }
-    setDragging(null)
-    setRoom(next)
+    commitRoom(next)
 
-    if (complete && room.mode === 'solo') {
-      const unlocked = Math.min(LEVELS.length, room.level + 1)
+    if (complete && currentRoom.mode === 'solo') {
+      const unlocked = Math.min(LEVELS.length, currentRoom.level + 1)
       unlockThrough(unlocked)
     }
-    await pushRoom(next)
+    if (currentRoom.mode === 'solo') return
+
+    const before = new Map(currentRoom.pieces.map((piece) => [piece.id, piece]))
+    const changed = nextPieces
+      .filter((piece) => {
+        const previous = before.get(piece.id)
+        const different =
+          !previous ||
+          previous.x !== piece.x ||
+          previous.y !== piece.y ||
+          previous.group !== piece.group ||
+          Boolean(isPiecePlaced(previous)) !== Boolean(isPiecePlaced(piece))
+        return different || piece.group === originalGroup || piece.group === activeGroup
+      })
+      .map((piece) => ({
+        id: piece.id,
+        x: piece.x,
+        y: piece.y,
+        group: piece.group,
+        placed: isPiecePlaced(piece),
+      }))
+
+    settlingRef.current = true
+    const saved = await sendAction({
+      type: 'settle',
+      playerId: meRef.current,
+      startedAt: currentRoom.startedAt,
+      pieces: changed,
+    })
+    settlingRef.current = false
+
+    if (!saved) {
+      const pending = pendingRoomRef.current
+      pendingRoomRef.current = null
+      if (pending) commitRoom(pending)
+      return
+    }
+
+    const pending = pendingRoomRef.current
+    if (pending && (saved.revision ?? 0) >= (pending.revision ?? 0)) {
+      pendingRoomRef.current = null
+    }
   }
 
   const restart = async () => {
-    if (!room) return
-    const next: Room = {
-      ...room,
-      status: 'playing',
-      pieces: createPieces(puzzleConfig(room)),
-      progress: 0,
-      startedAt: new Date().toISOString(),
-      completedAt: undefined,
-      players: room.players.map((player) => ({ ...player, score: 0, moves: 0 })),
+    const currentRoom = latestRoomRef.current
+    if (!currentRoom) return
+
+    if (currentRoom.mode === 'solo') {
+      commitRoom({
+        ...currentRoom,
+        status: 'playing',
+        pieces: createPieces(puzzleConfig(currentRoom)),
+        progress: 0,
+        startedAt: new Date().toISOString(),
+        completedAt: undefined,
+        players: currentRoom.players.map((player) => ({ ...player, score: 0, moves: 0 })),
+      })
+      return
     }
-    setRoom(next)
-    await pushRoom(next)
+
+    await sendAction({ type: 'restart', playerId: meRef.current })
   }
 
   const keepPlaying = async () => {
-    if (!room) return
-    const next: Room = {
-      ...room,
-      status: 'playing',
-      completedAt: undefined,
+    const currentRoom = latestRoomRef.current
+    if (!currentRoom) return
+
+    if (currentRoom.mode === 'solo') {
+      commitRoom({ ...currentRoom, status: 'playing', completedAt: undefined })
+      return
     }
-    setRoom(next)
-    await pushRoom(next)
+
+    await sendAction({ type: 'keep-playing', playerId: meRef.current })
   }
 
   const continueToNextLevel = () => {
@@ -1049,7 +1326,7 @@ export function PuzzleGame() {
     const nextLevel = room.level + 1
     unlockThrough(nextLevel)
     setSelectedLevel(nextLevel)
-    setRoom({
+    commitRoom({
       ...room,
       level: nextLevel,
       imageId: soloArtwork(nextLevel).id,
@@ -1063,14 +1340,39 @@ export function PuzzleGame() {
   }
 
   const returnHome = () => {
+    const currentRoom = latestRoomRef.current
+    const player = meRef.current
+    if (currentRoom?.mode === 'multi' && player) {
+      void fetch(`/api/game-rooms/${currentRoom.id}/actions`, {
+        method: 'POST',
+        keepalive: true,
+        headers: {
+          'Content-Type': 'application/json',
+          'x-room-code': currentRoom.code,
+        },
+        body: JSON.stringify({ type: 'leave', playerId: player }),
+      }).catch(() => {
+        // Leaving is best-effort; the heartbeat window expires on its own.
+      })
+    }
+
+    pendingRoomRef.current = null
+    draggingRef.current = null
+    settlingRef.current = false
+    latestRoomRef.current = null
+    setDragging(null)
     setShowChat(false)
     setRoom(null)
     setScreen('home')
+    screenRef.current = 'home'
     setError('')
+    setMe('')
+    meRef.current = ''
     window.history.replaceState({}, '', '/')
   }
 
   const myPlayer = room?.players.find((player) => player.playerId === me)
+  const onlineCount = (room?.players || []).filter((player) => isPlayerOnline(player)).length
   const sortedPlayers = useMemo(
     () => [...(room?.players || [])].sort((a, b) => b.score - a.score),
     [room?.players],
@@ -1640,6 +1942,12 @@ export function PuzzleGame() {
         </div>
       </header>
 
+      {error && (
+        <div className="mx-3 mt-3 rounded-xl bg-[#fff0ed] px-4 py-3 text-sm font-bold text-[#d44d43] sm:mx-4 lg:mx-6">
+          {error}
+        </div>
+      )}
+
       <div className="grid min-h-[calc(100vh-64px)] lg:min-h-[calc(100vh-80px)] lg:grid-cols-[minmax(0,1fr)_300px]">
         <section className="flex min-w-0 flex-col p-3 sm:p-4 lg:p-6">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-3 sm:mb-4">
@@ -1819,7 +2127,9 @@ export function PuzzleGame() {
                   )
                 })}
               </svg>
-              {room.movingBy && (
+              {room.movingBy &&
+                room.movingAt &&
+                Date.now() - new Date(room.movingAt).getTime() < 6000 && (
                 <div className="absolute top-4 left-4 rounded-xl bg-[#293249]/90 px-3 py-2 text-xs font-black text-white shadow-lg backdrop-blur">
                   {room.movingBy} is moving a piece
                 </div>
@@ -1890,7 +2200,7 @@ export function PuzzleGame() {
               {room.mode === 'solo' ? 'Your score' : 'Your team'}
             </h2>
             <span className="rounded-full bg-[#ecfaf7] px-2.5 py-1 text-xs font-black text-[#21a294]">
-              {room.mode === 'solo' ? `${room.progress}% done` : `${room.players.length} online`}
+              {room.mode === 'solo' ? `${room.progress}% done` : `${onlineCount} online`}
             </span>
           </div>
           <div className="mt-4 space-y-3">
@@ -1903,7 +2213,11 @@ export function PuzzleGame() {
                   >
                     {player.name.slice(0, 1).toUpperCase()}
                   </div>
-                  <span className="absolute -right-0.5 -bottom-0.5 h-3.5 w-3.5 rounded-full border-2 border-white bg-[#35c59e]" />
+                  <span
+                    className={`absolute -right-0.5 -bottom-0.5 h-3.5 w-3.5 rounded-full border-2 border-white ${
+                      isPlayerOnline(player) ? 'bg-[#35c59e]' : 'bg-[#c9c5bd]'
+                    }`}
+                  />
                 </div>
                 <div className="min-w-0 flex-1">
                   <p className="truncate font-black">
@@ -1978,7 +2292,7 @@ export function PuzzleGame() {
               <div className="mb-3 flex items-center justify-between">
                 <p className="font-black">All players</p>
                 <span className="text-xs font-black text-[#209e91]">
-                  {room.players.length} online
+                  {onlineCount} online
                 </span>
               </div>
               <div className="grid grid-cols-2 gap-2">
@@ -2097,7 +2411,7 @@ export function PuzzleGame() {
       )}
 
       {room.status === 'completed' && (
-        <div className="fixed inset-0 z-50 grid place-items-center overflow-y-auto bg-[#202a41]/55 p-3 backdrop-blur-md sm:p-5">
+        <div className="fixed inset-0 z-[160] grid place-items-center overflow-y-auto bg-[#202a41]/55 p-3 backdrop-blur-md sm:p-5">
           <div className="win-pop relative my-auto w-full max-w-lg rounded-[1.75rem] bg-white p-5 text-center shadow-2xl sm:rounded-[2.5rem] sm:p-8">
             <div className="mx-auto grid h-16 w-16 place-items-center rounded-[1.4rem] bg-[#fff1bd] text-[#f0a91d] shadow-lg sm:h-20 sm:w-20 sm:rounded-[1.7rem]">
               <PuzzleMark className="h-9 w-9" />

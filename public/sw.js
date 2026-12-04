@@ -1,4 +1,4 @@
-const CACHE_NAME = 'puzzly-solo-v2'
+const CACHE_NAME = 'puzzly-solo-v3'
 const OFFLINE_ASSETS = [
   '/',
   '/images/coastal-puzzle.png',

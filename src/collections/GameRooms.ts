@@ -120,24 +120,6 @@ export const GameRooms: CollectionConfig = {
       name: 'messages',
       type: 'array',
       maxRows: 100,
-      validate: (value: unknown, { siblingData }) => {
-        if (value === null || value === undefined) return true
-        if (!Array.isArray(value)) return 'Chat messages must be a list.'
-
-        const roomData = siblingData as {
-          players?: Array<{ playerId?: unknown; name?: unknown }>
-        }
-        const players = Array.isArray(roomData.players) ? roomData.players : []
-        const valid = value.every((message) => {
-          if (!message || typeof message !== 'object') return false
-          const candidate = message as { playerId?: unknown; name?: unknown }
-          return players.some(
-            (player: { playerId?: unknown; name?: unknown }) =>
-              player.playerId === candidate.playerId && player.name === candidate.name,
-          )
-        })
-        return valid ? true : 'Every chat message must belong to a player in this room.'
-      },
       fields: [
         { name: 'playerId', type: 'text', required: true, maxLength: 64 },
         { name: 'name', type: 'text', required: true, maxLength: 24 },
@@ -163,6 +145,13 @@ export const GameRooms: CollectionConfig = {
       defaultValue: 0,
     },
     {
+      name: 'revision',
+      type: 'number',
+      min: 0,
+      defaultValue: 0,
+      admin: { position: 'sidebar', readOnly: true },
+    },
+    {
       name: 'startedAt',
       type: 'date',
     },
@@ -178,6 +167,10 @@ export const GameRooms: CollectionConfig = {
       name: 'movingBy',
       type: 'text',
       maxLength: 24,
+    },
+    {
+      name: 'movingAt',
+      type: 'date',
     },
   ],
   timestamps: true,

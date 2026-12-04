@@ -8,6 +8,7 @@ import { Media } from './collections/Media'
 import { Folders } from './collections/Folders'
 import { Tags } from './collections/Tags'
 import { GameRooms } from './collections/GameRooms'
+import { GameRoomCommits } from './collections/GameRoomCommits'
 
 const filename = fileURLToPath(import.meta.url)
 const dirname = path.dirname(filename)
@@ -31,7 +32,7 @@ export default buildFigmaConfig({
     fallbackLanguage: 'en',
     supportedLanguages: { en: adminLanguage },
   },
-  collections: [Admins, Media, Folders, Tags, GameRooms],
+  collections: [Admins, Media, Folders, Tags, GameRooms, GameRoomCommits],
   typescript: {
     outputFile: path.resolve(dirname, 'payload-types.ts'),
   },

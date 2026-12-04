@@ -1,3 +1,10 @@
+import {
+  applyRoomAction,
+  isRoomAction,
+  RoomActionError,
+  type RoomState,
+} from './game-room-state'
+
 type LocalPlayer = {
   playerId: string
   name: string
@@ -43,6 +50,8 @@ type LocalGameRoom = {
   completedAt?: string
   movingPieceId?: string
   movingBy?: string
+  movingAt?: string
+  revision: number
   createdAt: string
   updatedAt: string
 }
@@ -174,6 +183,7 @@ export async function createLocalGameRoom(request: Request) {
     messages: [],
     pieces,
     progress: 0,
+    revision: 0,
     createdAt: now,
     updatedAt: now,
   }
@@ -236,13 +246,58 @@ export async function updateLocalGameRoom(request: Request, id: string) {
       typeof body.progress === 'number' && Number.isFinite(body.progress)
         ? Math.max(0, Math.min(100, body.progress))
         : room.progress,
-    startedAt: typeof body.startedAt === 'string' ? body.startedAt : undefined,
-    completedAt: typeof body.completedAt === 'string' ? body.completedAt : undefined,
+    startedAt:
+      body.startedAt === null
+        ? undefined
+        : typeof body.startedAt === 'string'
+          ? body.startedAt
+          : room.startedAt,
+    completedAt:
+      body.completedAt === null
+        ? undefined
+        : typeof body.completedAt === 'string'
+          ? body.completedAt
+          : room.completedAt,
     movingPieceId: typeof body.movingPieceId === 'string' ? body.movingPieceId : undefined,
     movingBy: typeof body.movingBy === 'string' ? body.movingBy : undefined,
+    movingAt: typeof body.movingAt === 'string' ? body.movingAt : undefined,
+    revision:
+      typeof body.revision === 'number' && Number.isFinite(body.revision)
+        ? Math.max(room.revision, body.revision)
+        : room.revision,
     updatedAt: nextUpdatedAt(room.updatedAt),
   }
 
   rooms.set(room.code, updated)
   return Response.json({ doc: updated })
+}
+
+/**
+ * Applies one player action to the in-memory room used by local development.
+ * The same reducer runs for Payload-backed rooms.
+ */
+export async function applyLocalRoomAction(request: Request, id: string, action: unknown) {
+  const room = [...rooms.values()].find((candidate) => candidate.id === id)
+  if (!room || !hasRoomCode(request, room.code)) {
+    return errorResponse('Room not found. Check the room code and try again.', 404)
+  }
+  if (!isRoomAction(action)) {
+    return errorResponse('That room action is not supported.', 400)
+  }
+
+  try {
+    const updated = applyRoomAction(room as unknown as RoomState, action)
+    const saved: LocalGameRoom = {
+      ...(updated as unknown as LocalGameRoom),
+      id: room.id,
+      code: room.code,
+      createdAt: room.createdAt,
+      updatedAt: new Date().toISOString(),
+    }
+    rooms.set(saved.code, saved)
+    return Response.json({ doc: saved })
+  } catch (error) {
+    if (error instanceof RoomActionError) return errorResponse(error.message, error.status)
+    return errorResponse('Could not update the room.', 500)
+  }
 }
