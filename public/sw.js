@@ -1,7 +1,7 @@
-const CACHE_NAME = 'puzzly-solo-v3'
+const CACHE_NAME = 'puzzly-solo-v4'
 const OFFLINE_ASSETS = [
   '/',
-  '/images/coastal-puzzle.png',
+  '/images/coastal-puzzle.jpg',
   '/images/puzzles/art-02.jpg',
   '/images/puzzles/art-03.jpg',
   '/images/puzzles/art-04.jpg',
@@ -21,12 +21,12 @@ const OFFLINE_ASSETS = [
   '/images/puzzles/art-18.jpg',
   '/images/puzzles/art-19.jpg',
   '/images/puzzles/art-20.jpg',
-  '/images/puzzles/art-21.png',
-  '/images/puzzles/art-22.png',
-  '/images/puzzles/art-23.png',
-  '/images/puzzles/art-24.png',
-  '/images/puzzles/art-25.png',
-  '/images/puzzles/art-26.png',
+  '/images/puzzles/art-21.jpg',
+  '/images/puzzles/art-22.jpg',
+  '/images/puzzles/art-23.jpg',
+  '/images/puzzles/art-24.jpg',
+  '/images/puzzles/art-25.jpg',
+  '/images/puzzles/art-26.jpg',
 ]
 
 self.addEventListener('install', (event) => {
@@ -56,11 +56,16 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          const copy = response.clone()
-          caches.open(CACHE_NAME).then((cache) => cache.put('/', copy))
+          // Only the game shell is an offline document. Caching admin or API
+          // navigations under '/' would replace the offline game with another
+          // page's HTML.
+          if (url.pathname === '/' && response.ok) {
+            const copy = response.clone()
+            caches.open(CACHE_NAME).then((cache) => cache.put('/', copy))
+          }
           return response
         })
-        .catch(() => caches.match('/')),
+        .catch(() => (url.pathname === '/' ? caches.match('/') : Response.error())),
     )
     return
   }

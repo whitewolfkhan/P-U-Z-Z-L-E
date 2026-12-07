@@ -100,7 +100,7 @@ const ARTWORKS = [
     id: 'coast',
     title: 'Coastal Dream',
     category: 'Landscapes',
-    src: '/images/coastal-puzzle.png',
+    src: '/images/coastal-puzzle.jpg',
   },
   {
     id: 'art-02',
@@ -220,37 +220,37 @@ const ARTWORKS = [
     id: 'art-21',
     title: 'Rainlight Floating Market',
     category: 'Anime scenarios',
-    src: '/images/puzzles/art-21.png',
+    src: '/images/puzzles/art-21.jpg',
   },
   {
     id: 'art-22',
     title: 'Aurora Observatory Village',
     category: 'Landscapes',
-    src: '/images/puzzles/art-22.png',
+    src: '/images/puzzles/art-22.jpg',
   },
   {
     id: 'art-23',
     title: 'Cliffside Library City',
     category: 'Buildings',
-    src: '/images/puzzles/art-23.png',
+    src: '/images/puzzles/art-23.jpg',
   },
   {
     id: 'art-24',
     title: 'Coral Research Bay',
     category: 'Animals',
-    src: '/images/puzzles/art-24.png',
+    src: '/images/puzzles/art-24.jpg',
   },
   {
     id: 'art-25',
     title: 'Windmill Harvest Festival',
     category: 'Flowers',
-    src: '/images/puzzles/art-25.png',
+    src: '/images/puzzles/art-25.jpg',
   },
   {
     id: 'art-26',
     title: 'Sky Garden Academy',
     category: 'Nature',
-    src: '/images/puzzles/art-26.png',
+    src: '/images/puzzles/art-26.jpg',
   },
 ] as const
 const CATEGORIES = [
@@ -1452,7 +1452,7 @@ export function PuzzleGame() {
             <div className="relative overflow-hidden rounded-[1.75rem] border-[6px] border-white bg-white shadow-[0_25px_60px_rgba(55,66,92,.18)] sm:rounded-[2.5rem] sm:border-[10px] sm:shadow-[0_35px_80px_rgba(55,66,92,.2)]">
               <div className="absolute inset-0 z-10 bg-gradient-to-t from-[#18243a]/10 to-transparent" />
               <Image
-                src="/images/coastal-puzzle.png"
+                src="/images/coastal-puzzle.jpg"
                 alt="Colorful coastal village puzzle"
                 width={1536}
                 height={1024}
@@ -1603,7 +1603,7 @@ export function PuzzleGame() {
             </div>
             <div className="overflow-hidden rounded-[2rem] border border-white/10 bg-white/5 p-3 shadow-2xl">
               <Image
-                src="/images/puzzles/art-24.png"
+                src="/images/puzzles/art-24.jpg"
                 alt="Friends exploring a colorful coral research bay"
                 width={1536}
                 height={1024}
