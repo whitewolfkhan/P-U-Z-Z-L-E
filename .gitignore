@@ -12,3 +12,4 @@ next-env.d.ts
 *-debug.log*
 logs/
 *.log
+artwork-source/
